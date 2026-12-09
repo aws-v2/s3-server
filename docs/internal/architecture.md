@@ -16,6 +16,30 @@ This document describes the high-level architecture and design decisions for the
 - Background workers: lifecycle tasks, garbage collection, multipart assembly
 - Metrics & logging: structured logs and Prometheus metrics
 
+#### Successful file-transfer usage events
+
+The S3 service publishes usage events only after a file upload or download
+completes successfully. Upload bytes are counted from the bytes accepted and
+stored; download bytes are counted from the response stream. Elapsed duration
+uses the monotonic Go clock and is emitted in both milliseconds and seconds.
+Throughput is `bytes / elapsed_seconds`, with zero throughput for a zero-duration
+transfer.
+
+Usage events use JetStream subject
+`<profile>.s3.v1.events.usage.file_upload` or
+`<profile>.s3.v1.events.usage.file_download`. The payload contains `event_id`,
+`kind`, `direction`, `status`, `owner_id`, `bucket_id`, `region`, byte counters,
+`duration_ms`, `duration_seconds`, `average_bytes_per_second`, and `at`. It does
+not contain object keys, filenames, credentials, or client-supplied owner IDs.
+`event_id` is also sent as the JetStream message ID for ingestion idempotency.
+
+The existing metrics HTTP `S3IngestRequest` contract currently has byte/request
+counters but not event IDs or transfer duration/throughput fields. The
+external receiver must explicitly add support for the usage-event fields above
+and consume the usage subjects before those events are treated as receiver
+metrics. Publishing remains asynchronous and failure is logged without
+affecting a successful file operation.
+
 ### Data flow
 
 1. Client authenticates and sends requests to the HTTP API.

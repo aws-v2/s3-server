@@ -24,24 +24,24 @@ func (m *UsageMeter) BillableOut() int64 {
 
 // UsageEvent is the replayable record published for billing.
 type UsageEvent struct {
-	EventID         string    `json:"event_id"`
-	Kind            string    `json:"kind"`
-	Direction       string    `json:"direction"`
-	Status          string    `json:"status"`
-	UserID          string    `json:"user_id"`  // who made the request (may be the nil UUID on token routes)
-	OwnerID         string    `json:"owner_id"` // who is billed
-	BucketID        string    `json:"bucket_id"`
-	Region          string    `json:"region"`
-	BytesIn         int64     `json:"bytes_in"`
-	BytesOut        int64     `json:"bytes_out"`
-	Objects         int       `json:"objects"`
-	DurationMs      int64     `json:"duration_ms"`
-	At              time.Time `json:"at"`
-	BytesStored     int64     `json:"bytes_stored"`
-	IntervalSeconds int64     `json:"interval_seconds"`
+	EventID               string    `json:"event_id"`
+	Kind                  string    `json:"kind"`
+	Direction             string    `json:"direction"`
+	Status                string    `json:"status"`
+	UserID                string    `json:"user_id"`  // who made the request (may be the nil UUID on token routes)
+	OwnerID               string    `json:"owner_id"` // who is billed
+	BucketID              string    `json:"bucket_id"`
+	Region                string    `json:"region"`
+	BytesIn               int64     `json:"bytes_in"`
+	BytesOut              int64     `json:"bytes_out"`
+	Objects               int       `json:"objects"`
+	DurationMs            int64     `json:"duration_ms"`
+	DurationSeconds       float64   `json:"duration_seconds"`
+	AverageBytesPerSecond float64   `json:"average_bytes_per_second"`
+	At                    time.Time `json:"at"`
+	BytesStored           int64     `json:"bytes_stored"`
+	IntervalSeconds       int64     `json:"interval_seconds"`
 }
-
-
 
 type BucketUsage struct {
 	OwnerID, BucketID, Region string

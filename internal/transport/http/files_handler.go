@@ -240,7 +240,6 @@ func (h *HandlerForFiles) UploadFilePresign(c *gin.Context) {
 	c.Request.Body = io.NopCloser(bytes.NewBuffer(peek)) // restore so rest of handler still works
 	fmt.Printf("======>1")
 
-
 	// 1. Extract token from query
 	token := c.Query("t")
 	if token == "" {
@@ -627,7 +626,8 @@ func (h *HandlerForFiles) DownloadFile3(c *gin.Context) {
 
 	c.Status(http.StatusOK)
 
-	_, err = io.Copy(c.Writer, object)
+	transferStart := time.Now()
+	bytesStreamed, err := io.Copy(c.Writer, object)
 
 	if err != nil {
 		log.Printf(
@@ -638,6 +638,28 @@ func (h *HandlerForFiles) DownloadFile3(c *gin.Context) {
 		)
 		return
 	}
+
+	if metadata.Size > 0 && bytesStreamed != metadata.Size {
+		log.Printf(
+			"[Handler:DownloadFile3] Streaming incomplete requestID=%s fileID=%s streamed=%d expected=%d",
+			requestID,
+			metadata.FileID,
+			bytesStreamed,
+			metadata.Size,
+		)
+		return
+	}
+
+	m := usage.FromContext(c.Request.Context())
+	_ = usage.PublishSuccessfulTransfer(
+		c.Request.Context(),
+		"file_download",
+		m.OwnerID,
+		m.BucketID,
+		m.Region,
+		bytesStreamed,
+		transferStart,
+	)
 
 	log.Printf(
 		"[Handler:DownloadFile3] Streaming completed requestID=%s fileID=%s",
@@ -746,7 +768,8 @@ func (h *HandlerForFiles) DownloadFile2(c *gin.Context) {
 
 	c.Status(http.StatusOK)
 
-	_, err = io.Copy(c.Writer, object)
+	transferStart := time.Now()
+	bytesStreamed, err := io.Copy(c.Writer, object)
 
 	if err != nil {
 		log.Printf(
@@ -757,6 +780,28 @@ func (h *HandlerForFiles) DownloadFile2(c *gin.Context) {
 		)
 		return
 	}
+
+	if metadata.Size > 0 && bytesStreamed != metadata.Size {
+		log.Printf(
+			"[Handler:DownloadFile2] Streaming incomplete requestID=%s fileID=%s streamed=%d expected=%d",
+			requestID,
+			metadata.FileID,
+			bytesStreamed,
+			metadata.Size,
+		)
+		return
+	}
+
+	m := usage.FromContext(c.Request.Context())
+	_ = usage.PublishSuccessfulTransfer(
+		c.Request.Context(),
+		"file_download",
+		m.OwnerID,
+		m.BucketID,
+		m.Region,
+		bytesStreamed,
+		transferStart,
+	)
 
 	log.Printf(
 		"[Handler:DownloadFile2] Streaming completed requestID=%s fileID=%s",

@@ -14,9 +14,9 @@ import (
 
 // NATSAdapter implements event publishing using NATS
 type NATSAdapter struct {
-	conn    *nats.Conn
-	js      nats.JetStreamContext
-	profile string
+	conn       *nats.Conn
+	js         nats.JetStreamContext
+	profile    string
 	natsPrefix string
 }
 
@@ -30,7 +30,7 @@ type Event struct {
 }
 
 // NewNATSAdapter creates a new NATS event publisher
-func NewNATSAdapter(url, user, password string, profile,natsPrefix string) (*NATSAdapter, error) {
+func NewNATSAdapter(url, user, password string, profile, natsPrefix string) (*NATSAdapter, error) {
 	// Connect to NATS with resilient options
 	options := []nats.Option{
 		nats.RetryOnFailedConnect(true),
@@ -63,9 +63,9 @@ func NewNATSAdapter(url, user, password string, profile,natsPrefix string) (*NAT
 	}
 
 	adapter := &NATSAdapter{
-		conn:    conn,
-		js:      js,
-		profile: profile,
+		conn:       conn,
+		js:         js,
+		profile:    profile,
 		natsPrefix: natsPrefix,
 	}
 
@@ -167,6 +167,26 @@ func (n *NATSAdapter) PublishEvent(ctx context.Context, event Event) error {
 	return n.Publish(ctx, topic, event)
 }
 
+// PublishUsageEvent publishes a replayable usage event to the S3 usage subject.
+// The event ID is used as the JetStream message ID so retries are deduplicated
+// while NATS retains and acknowledges the delivery.
+func (n *NATSAdapter) PublishUsageEvent(ctx context.Context, event domain.UsageEvent) error {
+	data, err := json.Marshal(event)
+	if err != nil {
+		return fmt.Errorf("failed to marshal usage event: %w", err)
+	}
+	if n.js == nil {
+		return fmt.Errorf("NATS JetStream is unavailable")
+	}
+
+	topic := fmt.Sprintf("%s.s3.v1.events.usage.%s", n.profile, event.Kind)
+	_, err = n.js.Publish(topic, data, nats.MsgId(event.EventID))
+	if err != nil {
+		return fmt.Errorf("failed to publish usage event to jetstream: %w", err)
+	}
+	return nil
+}
+
 // PublishFileEvent publishes a file-related event
 func (n *NATSAdapter) PublishFileEvent(ctx context.Context, eventType, bucketID, fileID, key string, metadata interface{}) error {
 	event := Event{
@@ -181,7 +201,7 @@ func (n *NATSAdapter) PublishFileEvent(ctx context.Context, eventType, bucketID,
 		},
 	}
 
-	topic := fmt.Sprintf("%s.metrics.raw.logs",n.natsPrefix)
+	topic := fmt.Sprintf("%s.metrics.raw.logs", n.natsPrefix)
 	return n.Publish(ctx, topic, event)
 }
 
@@ -283,17 +303,17 @@ func (n *NATSAdapter) RequestInstanceToken(ctx context.Context, userID, instance
 		return "", fmt.Errorf("failed to marshal instance token request: %w", err)
 	}
 
-	slog.Info("[S3-NATS] [REQUEST]", 
-		slog.String("subject", subject), 
-		slog.String("correlation_id", correlationID), 
-		slog.String("user_id", userID), 
+	slog.Info("[S3-NATS] [REQUEST]",
+		slog.String("subject", subject),
+		slog.String("correlation_id", correlationID),
+		slog.String("user_id", userID),
 		slog.String("instance_id", instanceID))
 
 	msg, err := n.conn.RequestWithContext(ctx, subject, data)
 	if err != nil {
-		slog.Error("[S3-NATS] [ERROR] RequestInstanceToken failed", 
-			slog.String("correlation_id", correlationID), 
-			slog.Any("error", err), 
+		slog.Error("[S3-NATS] [ERROR] RequestInstanceToken failed",
+			slog.String("correlation_id", correlationID),
+			slog.Any("error", err),
 			slog.String("status", n.conn.Status().String()))
 		return "", fmt.Errorf("NATS request failed: %w", err)
 	}

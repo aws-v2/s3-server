@@ -263,6 +263,7 @@ func main() {
 
 	// Initialize Metrics Client
 	metricsClient := metrics.NewMetricsClient(natsAdapter, cfg.Eureka.InstanceID)
+	usage.SetPublisher(usage.NewNATSPublisher(natsAdapter))
 
 	// 2. Initialize Application Layer (Services)
 	slog.Info("Initializing services...")
@@ -310,11 +311,11 @@ func main() {
 	if err := presignController.Start(); err != nil {
 		slog.Warn("Failed to start NATS presign controller", slog.Any("error", err))
 	}
-	prometheusmetrics .Serve(":7088", cfg.METRICS_API_KEY)
+	prometheusmetrics.Serve(":7088", cfg.METRICS_API_KEY)
 
 	// 4. Setup Router
 	router := gin.Default()
-	router.Use(prometheusmetrics.MetricsMiddleware())   // first, before auth and before SetupRoutes
+	router.Use(prometheusmetrics.MetricsMiddleware()) // first, before auth and before SetupRoutes
 
 	http.RegisterRoutes(router, handlers)
 

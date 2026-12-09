@@ -3,6 +3,7 @@ package usage
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log"
 	"strconv"
@@ -38,6 +39,73 @@ func (logPublisher) Publish(_ context.Context, e domain.UsageEvent) error {
 var publisher Publisher = logPublisher{}
 
 func SetPublisher(p Publisher) { publisher = p }
+
+// CalculateTransferMeasurements returns elapsed seconds and average throughput.
+// It returns zero throughput for zero or negative elapsed time.
+func CalculateTransferMeasurements(bytes int64, elapsed time.Duration) (float64, float64) {
+	if elapsed < 0 {
+		elapsed = 0
+	}
+	seconds := elapsed.Seconds()
+	if seconds <= 0 {
+		return 0, 0
+	}
+	return seconds, float64(bytes) / seconds
+}
+
+// PublishSuccessfulTransfer publishes only a completed file transfer.
+// start is measured with time.Now()/time.Since, whose elapsed-time implementation
+// uses the monotonic clock. Zero-duration transfers are accepted without division
+// by zero; average throughput is 0 in that case.
+func PublishSuccessfulTransfer(ctx context.Context, kind, ownerID, bucketID, region string, bytes int64, start time.Time) error {
+	if kind != "file_upload" && kind != "file_download" {
+		return fmt.Errorf("unsupported successful transfer kind: %s", kind)
+	}
+	if ownerID == "" || bytes < 0 {
+		return nil
+	}
+
+	elapsed := time.Since(start)
+	if elapsed < 0 {
+		elapsed = 0
+	}
+	seconds, throughput := CalculateTransferMeasurements(bytes, elapsed)
+
+	direction := "egress"
+	if kind == "file_upload" {
+		direction = "ingress"
+	}
+
+	event := domain.UsageEvent{
+		EventID:               uuid.NewString(),
+		Kind:                  kind,
+		Direction:             direction,
+		Status:                "completed",
+		OwnerID:               ownerID,
+		BucketID:              bucketID,
+		Region:                region,
+		BytesIn:               0,
+		BytesOut:              0,
+		Objects:               1,
+		DurationMs:            elapsed.Milliseconds(),
+		DurationSeconds:       seconds,
+		AverageBytesPerSecond: throughput,
+		At:                    time.Now().UTC(),
+	}
+	if kind == "file_upload" {
+		event.BytesIn = bytes
+	} else {
+		event.BytesOut = bytes
+	}
+
+	publishCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if err := publisher.Publish(publishCtx, event); err != nil {
+		log.Printf("[usage] successful transfer publish failed event_id=%s kind=%s err=%v", event.EventID, kind, err)
+		return err
+	}
+	return nil
+}
 
 var (
 	ingressBytes = promauto.NewCounterVec(

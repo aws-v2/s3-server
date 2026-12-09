@@ -33,6 +33,17 @@ type UploadService struct {
 	presign    *PresignService
 }
 
+type transferCountingReader struct {
+	reader io.Reader
+	bytes  int64
+}
+
+func (r *transferCountingReader) Read(p []byte) (int, error) {
+	n, err := r.reader.Read(p)
+	r.bytes += int64(n)
+	return n, err
+}
+
 func NewUploadService(
 	storage domain.StoragePort,
 	bucketRepo domain.BucketRepository,
@@ -55,7 +66,6 @@ func NewUploadService(
 func (s *UploadService) UploadObjectReader(ctx context.Context, bucketID, key string, reader io.Reader, size int64, contentType string, metadata map[string]string) error {
 	actor, _ := ctx.Value("actor").(domain.Actor)
 	filterID := actor.ID
- 
 
 	// Resolve bucket
 	bucket, err := s.resolveBucket(ctx, bucketID, filterID)
@@ -66,9 +76,11 @@ func (s *UploadService) UploadObjectReader(ctx context.Context, bucketID, key st
 	// Calculate SHA256 while saving
 	hash := sha256.New()
 	teeReader := io.TeeReader(reader, hash)
+	transferStart := time.Now()
+	countingReader := &transferCountingReader{reader: teeReader}
 
 	// Save object to storage
-	err = s.storage.SaveObjectReader(ctx, bucket.StorageName, key, teeReader, size, metadata)
+	err = s.storage.SaveObjectReader(ctx, bucket.StorageName, key, countingReader, size, metadata)
 	if err != nil {
 		return fmt.Errorf("failed to save object %s: %w", key, err)
 	}
@@ -91,6 +103,16 @@ func (s *UploadService) UploadObjectReader(ctx context.Context, bucketID, key st
 	if err != nil {
 		return fmt.Errorf("failed** to save file metadata for %s: %w", key, err)
 	}
+
+	_ = usage.PublishSuccessfulTransfer(
+		ctx,
+		"file_upload",
+		bucket.OwnerID,
+		bucket.ID,
+		bucket.Region,
+		countingReader.bytes,
+		transferStart,
+	)
 
 	// Emit metrics
 	go s.emitMetrics(context.Background(), bucket.ID, bucket.OwnerID, bucket.Region, dto.S3IngestRequest{
@@ -204,12 +226,9 @@ func (s *UploadService) resolveBucket(ctx context.Context, idOrName string, filt
 	bucket, err = s.bucketRepo.GetBucketByName(ctx, idOrName, filterID)
 	if err == nil {
 		return bucket, nil
-	}else{
-	log.Printf("Failed to resolve bucket by id and by name %s with thsi error %v and this filter id %v",idOrName, err,filterID)
+	} else {
+		log.Printf("Failed to resolve bucket by id and by name %s with thsi error %v and this filter id %v", idOrName, err, filterID)
 	}
-
-
-	
 
 	return domain.Bucket{}, fmt.Errorf("bucket not found: %s", idOrName)
 }
@@ -217,7 +236,7 @@ func (s *UploadService) resolveBucket(ctx context.Context, idOrName string, filt
 func (s *UploadService) UploadFile(
 	ctx context.Context,
 	input UploadFileInput,
-	prefixName ,userID string,
+	prefixName, userID string,
 ) (*UploadFileOutput, error) {
 
 	start := time.Now()
@@ -253,11 +272,10 @@ func (s *UploadService) UploadFile(
 		return nil, err
 	}
 
-	if prefixName=="root" || prefixName=="" {
+	if prefixName == "root" || prefixName == "" {
 		prefixName = bucket.ID
-		input.Prefix=bucket.ID
+		input.Prefix = bucket.ID
 	}
-
 
 	log.Printf(
 		"[UploadService] bucket resolved request_id=%s storage_name=%s owner_id=%s",
@@ -279,8 +297,6 @@ func (s *UploadService) UploadFile(
 	for _, f := range input.Files {
 		fileStart := time.Now()
 
-		totalBytes += f.Size
-
 		log.Printf(
 			"[UploadService] processing file request_id=%s filename=%s size=%d",
 			requestID,
@@ -298,6 +314,8 @@ func (s *UploadService) UploadFile(
 
 			fileData = []byte("placeholder data for " + f.Name)
 		}
+		actualBytes := int64(len(fileData))
+		totalBytes += actualBytes
 
 		objectKey := f.Name
 		if input.Prefix != "" {
@@ -362,8 +380,8 @@ func (s *UploadService) UploadFile(
 			Metadata:  metaMap,
 			SHA256:    sha256Value,
 			CreatedAt: time.Now(),
-			FolderId: input.Prefix,
-			FileName: f.Name,
+			FolderId:  input.Prefix,
+			FileName:  f.Name,
 		}
 
 		log.Printf(
@@ -388,6 +406,16 @@ func (s *UploadService) UploadFile(
 				err,
 			)
 		}
+
+		_ = usage.PublishSuccessfulTransfer(
+			ctx,
+			"file_upload",
+			bucket.OwnerID,
+			bucket.ID,
+			bucket.Region,
+			actualBytes,
+			fileStart,
+		)
 
 		// parent := bucket.ID
 		// parts := strings.Split(strings.Trim(prefixName, "/"), "/")
@@ -503,7 +531,6 @@ type FilesNotFoundForExport struct {
 func (s *UploadService) ExportSelect(ctx context.Context, files []string, bucketID string) (ExportOutput, error) {
 	actor := ctx.Value("userId")
 	filterID := fmt.Sprintf("%v", actor)
-	
 
 	// Resolve bucket
 	bucket, err := s.resolveBucket(ctx, bucketID, filterID)
@@ -511,7 +538,7 @@ func (s *UploadService) ExportSelect(ctx context.Context, files []string, bucket
 		return ExportOutput{}, err
 	}
 	m := usage.FromContext(ctx)
-m.BucketID, m.OwnerID, m.Region = bucket.ID, bucket.OwnerID, bucket.Region
+	m.BucketID, m.OwnerID, m.Region = bucket.ID, bucket.OwnerID, bucket.Region
 
 	// Get all files in the bucket from the database
 	repoFiles, err := s.fileRepo.ListFiles(ctx, bucket.ID)
@@ -566,7 +593,6 @@ m.BucketID, m.OwnerID, m.Region = bucket.ID, bucket.OwnerID, bucket.Region
 func (s *UploadService) ExportBucket(ctx context.Context, bucketID string) (ExportOutput, error) {
 	actor := ctx.Value("userId")
 	filterID := fmt.Sprintf("%v", actor)
- 
 
 	bucket, err := s.resolveBucket(ctx, bucketID, filterID)
 	if err != nil {
@@ -619,7 +645,6 @@ func (s *UploadService) ExportBucket(ctx context.Context, bucketID string) (Expo
 func (s *UploadService) ExportFolder(ctx context.Context, bucketID string, folderName string) (ExportOutput, error) {
 	actor := ctx.Value("userId")
 	filterID := fmt.Sprintf("%v", actor)
- 
 
 	bucket, err := s.resolveBucket(ctx, bucketID, filterID)
 	if err != nil {
@@ -679,7 +704,7 @@ func (s *UploadService) ExportFolder(ctx context.Context, bucketID string, folde
 // For each file: GetObject returns the raw bytes -> zip.Writer.Create adds an entry -> Write the bytes.
 // Finally, Close() flushes the zip central directory.
 // This is the same pattern used in prefix_service.go's createZipArchive.
-func (s *UploadService) 	createZipFromFiles(ctx context.Context, storageName string, keys []string) ([]byte, error) {
+func (s *UploadService) createZipFromFiles(ctx context.Context, storageName string, keys []string) ([]byte, error) {
 	buf := new(bytes.Buffer)
 	zipWriter := zip.NewWriter(buf)
 	log.Printf("---->&%v", storageName)
@@ -745,7 +770,7 @@ if(bucket_repo.containsAll(files_repo)){
 func (s *UploadService) CreateFolder(ctx context.Context, bucketID, folderName string) error {
 	actor, _ := ctx.Value("actor").(domain.Actor)
 	filterID := actor.ID
- 
+
 	bucket, err := s.resolveBucket(ctx, bucketID, filterID)
 	if err != nil {
 		return err
@@ -790,9 +815,8 @@ func generateID() string {
 	return uuid.New().String()
 }
 
-func (s *UploadService) GetFileInfo(ctx context.Context, bucketID, fileID,userID string) (*dto.FileInfoOutput, error) {
+func (s *UploadService) GetFileInfo(ctx context.Context, bucketID, fileID, userID string) (*dto.FileInfoOutput, error) {
 	filterID := userID
- 
 
 	// Resolve bucket by ID or Name
 	bucket, err := s.resolveBucket(ctx, bucketID, filterID)
@@ -844,7 +868,6 @@ func (s *UploadService) GetFileInfo(ctx context.Context, bucketID, fileID,userID
 func (s *UploadService) GetFileInfoFolder(ctx context.Context, bucketID, fileID, folderID string) (*dto.FileInfoOutput, error) {
 	actor, _ := ctx.Value("actor").(domain.Actor)
 	filterID := actor.ID
- 
 
 	// Resolve bucket by ID or Name
 	bucket, err := s.resolveBucket(ctx, bucketID, filterID)
@@ -903,7 +926,7 @@ func (s *UploadService) ListFiles(ctx context.Context, c *gin.Context, bucketNam
 	actor := c.GetString("userId")
 	filterID := fmt.Sprintf("%v", actor)
 	log.Printf("Updated filter id code: %s", filterID)
- 
+
 	// Resolve bucket by ID or Name
 	bucket, err := s.resolveBucket(ctx, bucketName, filterID)
 	if err != nil {
@@ -1056,178 +1079,153 @@ func (s *UploadService) countFilesRecursive(folderPath string, folderMap map[str
 	return count
 }
 
-
-
-
-
-
-
-
-
-
-
 func (s *UploadService) DownloadFile2(
-    ctx context.Context,
-    bucketId string,
-    fileID string,
-    userID string,
+	ctx context.Context,
+	bucketId string,
+	fileID string,
+	userID string,
 ) (io.ReadCloser, *dto.FileInfoOutput, error) {
 
-    log.Printf(
-        "[SERVICE] DownloadFile2: start actorID=%s bucketID=%s fileID=%s",
-        userID,
-        bucketId,
-        fileID,
-    )
+	log.Printf(
+		"[SERVICE] DownloadFile2: start actorID=%s bucketID=%s fileID=%s",
+		userID,
+		bucketId,
+		fileID,
+	)
 
-    bucket, err := s.resolveBucket(ctx, bucketId, userID)
-    if err != nil {
-        log.Printf(
-            "[SERVICE] DownloadFile2: resolveBucket failed bucketID=%s userID=%s err=%v",
-            bucketId,
-            userID,
-            err,
-        )
+	bucket, err := s.resolveBucket(ctx, bucketId, userID)
+	if err != nil {
+		log.Printf(
+			"[SERVICE] DownloadFile2: resolveBucket failed bucketID=%s userID=%s err=%v",
+			bucketId,
+			userID,
+			err,
+		)
 
-        return nil, nil, err
-    }
+		return nil, nil, err
+	}
 
-    log.Printf(
-        "[SERVICE] DownloadFile2: bucket resolved bucketID=%s storageName=%s",
-        bucket.ID,
-        bucket.StorageName,
-    )
+	m := usage.FromContext(ctx)
+	m.BucketID = bucket.ID
+	m.OwnerID = bucket.OwnerID
+	m.Region = bucket.Region
 
-    var file *domain.File
+	log.Printf(
+		"[SERVICE] DownloadFile2: bucket resolved bucketID=%s storageName=%s",
+		bucket.ID,
+		bucket.StorageName,
+	)
 
-    isSystemActor := userID == "00000000-0000-0000-0000-000000000000"
+	var file *domain.File
 
-    if isSystemActor {
-        log.Printf(
-            "[SERVICE] DownloadFile2: system actor resolving file by ID or key fileID=%s bucketID=%s",
-            fileID,
-            bucket.ID,
-        )
+	isSystemActor := userID == "00000000-0000-0000-0000-000000000000"
 
-        file, err = s.fileRepo.GetFileByIDOrKey(
-            ctx,
-            fileID,
-            bucket.ID,
-        )
-    } else {
-        log.Printf(
-            "[SERVICE] DownloadFile2: regular actor resolving file strictly by ID fileID=%s",
-            fileID,
-        )
+	if isSystemActor {
+		log.Printf(
+			"[SERVICE] DownloadFile2: system actor resolving file by ID or key fileID=%s bucketID=%s",
+			fileID,
+			bucket.ID,
+		)
 
-        file, err = s.fileRepo.GetFileByID(
-            ctx,
-            fileID,
-        )
-    }
+		file, err = s.fileRepo.GetFileByIDOrKey(
+			ctx,
+			fileID,
+			bucket.ID,
+		)
+	} else {
+		log.Printf(
+			"[SERVICE] DownloadFile2: regular actor resolving file strictly by ID fileID=%s",
+			fileID,
+		)
 
-    if err != nil {
-        log.Printf(
-            "[SERVICE] DownloadFile2: file resolution failed fileID=%s err=%v",
-            fileID,
-            err,
-        )
+		file, err = s.fileRepo.GetFileByID(
+			ctx,
+			fileID,
+		)
+	}
 
-        return nil, nil, fmt.Errorf(
-            "file not found: %w",
-            err,
-        )
-    }
+	if err != nil {
+		log.Printf(
+			"[SERVICE] DownloadFile2: file resolution failed fileID=%s err=%v",
+			fileID,
+			err,
+		)
 
-    log.Printf(
-        "[SERVICE] DownloadFile2: file resolved fileID=%s key=%s bucketID=%s size=%d",
-        file.ID,
-        file.Key,
-        file.BucketID,
-        file.Size,
-    )
+		return nil, nil, fmt.Errorf(
+			"file not found: %w",
+			err,
+		)
+	}
 
-    if file.BucketID != bucket.ID {
-        log.Printf(
-            "[SERVICE] DownloadFile2: bucket mismatch fileBucketID=%s requestedBucketID=%s",
-            file.BucketID,
-            bucket.ID,
-        )
+	log.Printf(
+		"[SERVICE] DownloadFile2: file resolved fileID=%s key=%s bucketID=%s size=%d",
+		file.ID,
+		file.Key,
+		file.BucketID,
+		file.Size,
+	)
 
-        return nil, nil, fmt.Errorf(
-            "file not in specified bucket",
-        )
-    }
+	if file.BucketID != bucket.ID {
+		log.Printf(
+			"[SERVICE] DownloadFile2: bucket mismatch fileBucketID=%s requestedBucketID=%s",
+			file.BucketID,
+			bucket.ID,
+		)
 
-    log.Printf(
-        "[SERVICE] DownloadFile2: opening object stream storageName=%s key=%s",
-        bucket.StorageName,
-        file.Key,
-    )
+		return nil, nil, fmt.Errorf(
+			"file not in specified bucket",
+		)
+	}
 
-    object, err := s.storage.GetObject2(
-        ctx,
-        bucket.StorageName,
-        file.Key,
-    )
+	log.Printf(
+		"[SERVICE] DownloadFile2: opening object stream storageName=%s key=%s",
+		bucket.StorageName,
+		file.Key,
+	)
 
-    if err != nil {
-        log.Printf(
-            "[SERVICE] DownloadFile2: storage.GetObject2 failed storageName=%s key=%s err=%v",
-            bucket.StorageName,
-            file.Key,
-            err,
-        )
+	object, err := s.storage.GetObject2(
+		ctx,
+		bucket.StorageName,
+		file.Key,
+	)
 
-        return nil, nil, fmt.Errorf(
-            "failed to retrieve file: %w",
-            err,
-        )
-    }
+	if err != nil {
+		log.Printf(
+			"[SERVICE] DownloadFile2: storage.GetObject2 failed storageName=%s key=%s err=%v",
+			bucket.StorageName,
+			file.Key,
+			err,
+		)
 
-    metadata := &dto.FileInfoOutput{
-        FileID:    file.ID,
-        BucketID:  file.BucketID,
-        Key:       file.Key,
-        Size:      file.Size,
-        MimeType:  file.MimeType,
-        Metadata:  file.Metadata,
-        SHA256:    file.SHA256,
-        CreatedAt: file.CreatedAt,
-    }
+		return nil, nil, fmt.Errorf(
+			"failed to retrieve file: %w",
+			err,
+		)
+	}
 
-    log.Printf(
-        "[SERVICE] DownloadFile2: stream opened fileID=%s size=%d",
-        file.ID,
-        file.Size,
-    )
+	metadata := &dto.FileInfoOutput{
+		FileID:    file.ID,
+		BucketID:  file.BucketID,
+		Key:       file.Key,
+		Size:      file.Size,
+		MimeType:  file.MimeType,
+		Metadata:  file.Metadata,
+		SHA256:    file.SHA256,
+		CreatedAt: file.CreatedAt,
+	}
 
-    return object, metadata, nil
+	log.Printf(
+		"[SERVICE] DownloadFile2: stream opened fileID=%s size=%d",
+		file.ID,
+		file.Size,
+	)
+
+	return object, metadata, nil
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 func (s *UploadService) DownloadFile(ctx context.Context, bucketId, fileID string, userID string) ([]byte, *dto.FileInfoOutput, error) {
 
-	log.Printf("[SERVICE] DownloadFile: start actorID=%s bucketID=%s fileID=%s ", userID, bucketId, fileID, )
+	log.Printf("[SERVICE] DownloadFile: start actorID=%s bucketID=%s fileID=%s ", userID, bucketId, fileID)
 
 	bucket, err := s.resolveBucket(ctx, bucketId, userID)
 	if err != nil {
@@ -1294,7 +1292,6 @@ func (s *UploadService) DownloadFile(ctx context.Context, bucketId, fileID strin
 func (s *UploadService) UpdateFileMetadata(ctx context.Context, bucketID, fileID string, input dto.UpdateFileMetadataInput) (*dto.FileInfoOutput, error) {
 	actor, _ := ctx.Value("actor").(domain.Actor)
 	filterID := actor.ID
- 
 
 	bucket, err := s.resolveBucket(ctx, bucketID, filterID)
 	if err != nil {
@@ -1336,7 +1333,6 @@ func (s *UploadService) UpdateFileMetadata(ctx context.Context, bucketID, fileID
 func (s *UploadService) CopyFile(ctx context.Context, sourceBucketID, fileID string, input dto.CopyFileInput) (*dto.FileInfoOutput, error) {
 	actor, _ := ctx.Value("actor").(domain.Actor)
 	filterID := actor.ID
-
 
 	sourceBucket, err := s.resolveBucket(ctx, sourceBucketID, filterID)
 	if err != nil {
@@ -1406,7 +1402,6 @@ func (s *UploadService) CopyFile(ctx context.Context, sourceBucketID, fileID str
 func (s *UploadService) MoveFile(ctx context.Context, sourceBucketName, fileID string, input dto.MoveFileInput) (*dto.FileInfoOutput, error) {
 	actor, _ := ctx.Value("actor").(domain.Actor)
 	filterID := actor.ID
- 
 
 	sourceBucket, err := s.resolveBucket(ctx, sourceBucketName, filterID)
 	if err != nil {
